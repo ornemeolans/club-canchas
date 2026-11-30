@@ -113,3 +113,25 @@ export function isValidWebhookSignature({ xSignature, xRequestId, dataId }) {
 
   return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(v1));
 }
+
+/**
+ * Devuelve el dinero de un pago ya acreditado (devolución total). Se usa
+ * cuando el admin cancela una reserva que sí se había cobrado por Mercado
+ * Pago (las reservas "preservadas" por un empleado no tienen paymentId,
+ * así que nunca pasan por acá — no hay nada que devolver).
+ * Doc: POST /v1/payments/{id}/refunds
+ */
+export async function refundPayment(paymentId) {
+  const res = await fetch(`https://api.mercadopago.com/v1/payments/${paymentId}/refunds`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${process.env.MP_ACCESS_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(`Mercado Pago rechazó la devolución: ${data?.message || res.status}`);
+  }
+  return data;
+}

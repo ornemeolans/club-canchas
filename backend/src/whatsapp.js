@@ -220,3 +220,132 @@ export async function sendWhatsAppModification(reservation, previous) {
 
   return sendWhatsAppMessage(to, payload, { logLabel: `modificación ${reservation.id}` });
 }
+
+// Pedido de confirmación de un turno "preservado" por un empleado (cargado
+// sin cobrar en el momento), disparado un día antes del turno. Si hay una
+// plantilla configurada se manda como "template" (funciona sin que el
+// cliente le haya escrito antes al club); si no, se manda como texto libre.
+// En cualquiera de los dos casos, al mandar el mensaje se abre una ventana
+// de 24hs en la que el cliente puede contestarnos por texto libre — por
+// eso alcanza con pedirle que responda "SI" o "NO".
+export async function sendWhatsAppPreserveConfirmationRequest(reservation) {
+  const to = normalizePhone(reservation.clientPhone);
+  const hour = `${String(reservation.hour).padStart(2, "0")}:00`;
+  const templateName = process.env.WHATSAPP_PRESERVE_TEMPLATE_NAME;
+
+  const payload = templateName
+    ? {
+        type: "template",
+        template: {
+          name: templateName,
+          language: {
+            code: process.env.WHATSAPP_PRESERVE_TEMPLATE_LANG || process.env.WHATSAPP_TEMPLATE_LANG || "es_AR",
+          },
+          components: [
+            {
+              type: "body",
+              parameters: [
+                { type: "text", text: reservation.courtName },
+                { type: "text", text: reservation.date },
+                { type: "text", text: hour },
+              ],
+            },
+          ],
+        },
+      }
+    : {
+        type: "text",
+        text: {
+          body:
+            `¡Hola ${reservation.clientName}! 👋 Tenés un turno preservado para mañana:\n` +
+            `${reservation.courtName}, ${reservation.date} a las ${hour}.\n\n` +
+            `Respondé *SI* para confirmarlo o *NO* si no lo vas a usar. Si no llega tu respuesta antes ` +
+            `del turno, se libera el horario.`,
+        },
+      };
+
+  return sendWhatsAppMessage(to, payload, { logLabel: `pedido de confirmación (turno preservado) ${reservation.id}` });
+}
+
+// Aviso corto de que la confirmación llegó bien, cuando el cliente contesta "SI".
+export async function sendWhatsAppPreserveConfirmed(reservation) {
+  const to = normalizePhone(reservation.clientPhone);
+  const hour = `${String(reservation.hour).padStart(2, "0")}:00`;
+  return sendWhatsAppMessage(
+    to,
+    {
+      type: "text",
+      text: {
+        body: `¡Turno confirmado! ${reservation.courtName}, ${reservation.date} a las ${hour}. Te esperamos 🎾⚽`,
+      },
+    },
+    { logLabel: `confirmación de turno preservado ${reservation.id}` }
+  );
+}
+
+// Aviso de que un turno preservado se liberó porque nadie lo confirmó a
+// tiempo (ni con un "NO" explícito ni por falta de respuesta).
+export async function sendWhatsAppPreserveReleased(reservation) {
+  const to = normalizePhone(reservation.clientPhone);
+  const hour = `${String(reservation.hour).padStart(2, "0")}:00`;
+  return sendWhatsAppMessage(
+    to,
+    {
+      type: "text",
+      text: {
+        body:
+          `Liberamos el turno preservado en ${reservation.courtName}, ${reservation.date} a las ${hour} ` +
+          `porque no llegamos a tener tu confirmación. Si todavía lo querés, escribinos y vemos disponibilidad.`,
+      },
+    },
+    { logLabel: `liberación de turno preservado ${reservation.id}` }
+  );
+}
+
+// Saca los mensajes de texto de un payload entrante del webhook de
+// WhatsApp (Meta manda mucho más que esto: estados de entrega, multimedia,
+// etc. — acá sólo nos interesa el texto). Devuelve [{ from, text }].
+// Doc: https://developers.facebook.com/docs/whatsapp/cloud-api/webhooks/payload-examples
+export function extractIncomingWhatsAppMessages(body) {
+  const out = [];
+  const entries = body?.entry || [];
+  for (const entry of entries) {
+    for (const change of entry.changes || []) {
+      const messages = change.value?.messages || [];
+      for (const msg of messages) {
+        if (msg.type === "text" && msg.text?.body) {
+          out.push({ from: msg.from, text: msg.text.body });
+        } else if (msg.type === "button" && msg.button?.text) {
+          // Si en algún momento se arma la plantilla con botones de
+          // respuesta rápida en vez de pedir texto libre, esto lo cubre.
+          out.push({ from: msg.from, text: msg.button.text });
+        } else if (msg.type === "interactive" && msg.interactive?.button_reply?.title) {
+          out.push({ from: msg.from, text: msg.interactive.button_reply.title });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// Interpreta la respuesta libre del cliente a "Respondé SI o NO" — tolera
+// mayúsculas/minúsculas, tildes, signos de puntuación, y frases más
+// naturales ("Si, dale", "No, gracias") mirando sólo la primera palabra.
+// Devuelve "yes", "no", o null si no se puede interpretar como ninguna de
+// las dos.
+const YES_WORDS = new Set(["si", "s", "confirmo", "confirmado", "dale", "ok", "listo", "obvio"]);
+const NO_WORDS = new Set(["no", "n", "cancelo", "cancelar"]);
+
+export function parseYesNoReply(text) {
+  const normalized = String(text || "")
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "") // saca tildes (así "sí" también matchea "si")
+    .replace(/[^a-z0-9\s]/g, " "); // saca signos de puntuación
+  const firstWord = normalized.split(/\s+/).find(Boolean);
+  if (!firstWord) return null;
+  if (YES_WORDS.has(firstWord)) return "yes";
+  if (NO_WORDS.has(firstWord)) return "no";
+  return null;
+}

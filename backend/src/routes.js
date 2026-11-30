@@ -15,10 +15,29 @@ import {
   getCourtSchedule,
   createBlock,
   removeBlock,
+  updateBlock,
   createBlockSeries,
+  updateBlockSeries,
+  removeBlockSeries,
+  createPreservedReservation,
+  findAwaitingConfirmationByPhone,
+  confirmPreservedReservation,
 } from "./store.js";
-import { createPaymentPreference, getPayment, searchApprovedPaymentByReference, isValidWebhookSignature } from "./mercadopago.js";
-import { sendWhatsAppConfirmation, sendWhatsAppCancellation, sendWhatsAppModification } from "./whatsapp.js";
+import {
+  createPaymentPreference,
+  getPayment,
+  searchApprovedPaymentByReference,
+  isValidWebhookSignature,
+  refundPayment,
+} from "./mercadopago.js";
+import {
+  sendWhatsAppConfirmation,
+  sendWhatsAppCancellation,
+  sendWhatsAppModification,
+  sendWhatsAppPreserveConfirmed,
+  extractIncomingWhatsAppMessages,
+  parseYesNoReply,
+} from "./whatsapp.js";
 import { appendReservationRow, readSheetRows, sheetUrl } from "./sheets.js";
 import { checkSeries } from "./alerts.js";
 
@@ -66,6 +85,29 @@ function requireAdmin(req, res, next) {
   }
   next();
 }
+
+// Variante más permisiva de requireAdmin: además de la clave de
+// administrador, acepta la clave de empleado (ADMIN_TOKEN o
+// EMPLOYEE_TOKEN indistintamente, en el mismo header). Los empleados sólo
+// pueden ver el calendario y preservar turnos para clientes — no bloquear,
+// cancelar/modificar reservas, ni ver la planilla — así que esas rutas
+// siguen protegidas con requireAdmin a secas.
+function requireStaff(req, res, next) {
+  const token = req.headers["x-admin-token"];
+  const isAdmin = !!process.env.ADMIN_TOKEN && token === process.env.ADMIN_TOKEN;
+  const isEmployee = !!process.env.EMPLOYEE_TOKEN && token === process.env.EMPLOYEE_TOKEN;
+  if (!isAdmin && !isEmployee) {
+    return res.status(401).json({ error: "No autorizado" });
+  }
+  req.staffRole = isAdmin ? "admin" : "employee";
+  next();
+}
+
+// Para que el panel sepa, apenas entra con una clave, si es admin o
+// empleado (y así mostrar sólo lo que le corresponde).
+router.get("/admin/whoami", requireStaff, (req, res) => {
+  res.json({ role: req.staffRole });
+});
 
 // Config de deportes/canchas/horarios para que el front no la tenga hardcodeada.
 router.get("/config", (_req, res) => {
@@ -172,6 +214,48 @@ router.post("/webhooks/mercadopago", async (req, res) => {
   }
 });
 
+// Verificación del webhook de WhatsApp: Meta pide este handshake una sola
+// vez, al configurar la URL del webhook en Meta for Developers.
+// Doc: https://developers.facebook.com/docs/graph-api/webhooks/getting-started
+router.get("/webhooks/whatsapp", (req, res) => {
+  const mode = req.query["hub.mode"];
+  const verifyToken = req.query["hub.verify_token"];
+  const challenge = req.query["hub.challenge"];
+  if (mode === "subscribe" && process.env.WHATSAPP_VERIFY_TOKEN && verifyToken === process.env.WHATSAPP_VERIFY_TOKEN) {
+    return res.status(200).send(challenge);
+  }
+  res.sendStatus(403);
+});
+
+// Mensajes entrantes de WhatsApp. Por ahora sólo se usan para levantar la
+// respuesta "SI"/"NO" del cliente a un turno preservado que está esperando
+// confirmación — cualquier otro mensaje (o cualquiera que no matchee un
+// turno esperando respuesta) se ignora sin generar error.
+router.post("/webhooks/whatsapp", (req, res) => {
+  res.sendStatus(200); // WhatsApp reintenta si no contestamos rápido, igual que Mercado Pago.
+
+  const incoming = extractIncomingWhatsAppMessages(req.body);
+  for (const { from, text } of incoming) {
+    const reply = parseYesNoReply(text);
+    if (!reply) continue;
+
+    const reservation = findAwaitingConfirmationByPhone(from);
+    if (!reservation) continue;
+
+    if (reply === "yes") {
+      confirmPreservedReservation(reservation.id);
+      sendWhatsAppPreserveConfirmed(reservation).catch((err) =>
+        console.error(`[whatsapp] Error avisando confirmación de ${reservation.id}:`, err)
+      );
+    } else {
+      const removed = cancelReservation(reservation.id);
+      if (removed) {
+        console.log(`[preserve] Turno ${removed.id} liberado: el cliente contestó que no.`);
+      }
+    }
+  }
+});
+
 // Verificación manual contra Mercado Pago (además del webhook automático):
 // busca en la cuenta del access token si esta reserva ya tiene un pago
 // aprobado, por si la notificación automática no llegó todavía.
@@ -239,6 +323,16 @@ router.delete("/admin/reservations/:id", requireAdmin, (req, res) => {
   sendWhatsAppCancellation(removed, { reason: req.body?.reason }).catch((err) =>
     console.error(`[whatsapp] Error avisando cancelación de ${removed.id}:`, err)
   );
+
+  // Sólo hay que devolver plata si el turno se había cobrado de verdad por
+  // Mercado Pago — los turnos "preservados" por un empleado no tienen
+  // paymentId (no se cobraron en el momento), así que no hay nada que
+  // reintegrar en esos casos.
+  if (removed.paymentId) {
+    refundPayment(removed.paymentId).catch((err) =>
+      console.error(`[mercadopago] Error devolviendo el pago de ${removed.id}:`, err.message)
+    );
+  }
 });
 
 // Modifica cancha/fecha/hora de una reserva confirmada, a pedido del
@@ -264,10 +358,11 @@ router.patch("/admin/reservations/:id", requireAdmin, (req, res) => {
   );
 });
 
-// Vista de calendario para el administrador: todas las canchas de un
-// deporte, con el estado de cada horario para una fecha (disponible,
-// reservado, bloqueado, en curso de pago, o ya pasado).
-router.get("/admin/schedule", requireAdmin, (req, res) => {
+// Vista de calendario para el administrador (y para el empleado, que
+// necesita ver qué horarios están libres para poder preservar un turno):
+// todas las canchas de un deporte, con el estado de cada horario para una
+// fecha (disponible, reservado, bloqueado, en curso de pago, o ya pasado).
+router.get("/admin/schedule", requireStaff, (req, res) => {
   const { date } = req.query;
   if (!date) return res.status(400).json({ error: "Falta date" });
 
@@ -282,18 +377,54 @@ router.get("/admin/schedule", requireAdmin, (req, res) => {
   res.json({ date, courts });
 });
 
+// Un empleado (o el admin) reserva un turno a nombre de un cliente sin
+// cobrarlo en el momento ("preservarlo"): el horario queda ocupado ya
+// mismo, y un día antes se le manda un WhatsApp al cliente para que lo
+// confirme. Si no contesta antes de que llegue el turno, se libera solo
+// (ver preserve.js).
+router.post("/admin/preserve", requireStaff, (req, res) => {
+  const { courtId, date, hour, clientName, clientPhone } = req.body || {};
+  if (!courtId || !date || hour == null || !clientName || !clientPhone) {
+    return res.status(400).json({ error: "Faltan datos (courtId, date, hour, clientName, clientPhone)" });
+  }
+  if (!findCourt(courtId)) return res.status(404).json({ error: "Cancha inexistente" });
+
+  const result = createPreservedReservation({
+    courtId,
+    date,
+    hour: Number(hour),
+    clientName,
+    clientPhone,
+    employeeName: req.staffRole === "admin" ? "Admin" : "Empleado",
+  });
+  if (result.error === "past") return res.status(409).json({ error: "Ese horario ya pasó" });
+  if (result.error === "taken") return res.status(409).json({ error: "Ese horario ya no está disponible" });
+  if (result.error === "invalid_court") return res.status(404).json({ error: "Cancha inexistente" });
+
+  res.status(201).json({ reservation: result.reservation });
+});
+
 // Bloquear un horario a mano (clases, mantenimiento, etc.) para que no
 // aparezca disponible, sin que haya una reserva real detrás.
 router.post("/admin/blocks", requireAdmin, (req, res) => {
-  const { courtId, date, hour, reason } = req.body || {};
+  const { courtId, date, hour, reason, color } = req.body || {};
   if (!courtId || !date || hour == null) {
     return res.status(400).json({ error: "Faltan datos (courtId, date, hour)" });
   }
   if (!findCourt(courtId)) return res.status(404).json({ error: "Cancha inexistente" });
 
-  const block = createBlock({ courtId, date, hour, reason });
+  const block = createBlock({ courtId, date, hour, reason, color });
   if (!block) return res.status(409).json({ error: "Ese horario ya no está disponible para bloquear" });
   res.status(201).json({ block });
+});
+
+// Cambiar motivo y/o color de un bloqueo puntual, sin afectar el resto de
+// la serie si pertenece a una.
+router.patch("/admin/blocks/:id", requireAdmin, (req, res) => {
+  const { reason, color } = req.body || {};
+  const block = updateBlock(req.params.id, { reason, color });
+  if (!block) return res.status(404).json({ error: "Bloqueo no encontrado" });
+  res.json({ block });
 });
 
 // Bloquear muchos turnos de una sola vez (ej. una clase semanal durante
@@ -302,13 +433,13 @@ router.post("/admin/blocks", requireAdmin, (req, res) => {
 // se manda un mail solo avisando que hay que decidir si se sigue
 // bloqueando o se libera el horario.
 router.post("/admin/blocks/bulk", requireAdmin, (req, res) => {
-  const { courtId, hour, dates, reason } = req.body || {};
+  const { courtId, hour, dates, reason, color } = req.body || {};
   if (!courtId || hour == null || !Array.isArray(dates) || dates.length === 0) {
     return res.status(400).json({ error: "Faltan datos (courtId, hour, dates[])" });
   }
   if (!findCourt(courtId)) return res.status(404).json({ error: "Cancha inexistente" });
 
-  const { series, created, skipped } = createBlockSeries({ courtId, hour, dates, reason });
+  const { series, created, skipped } = createBlockSeries({ courtId, hour, dates, reason, color });
   res.status(201).json({
     series,
     createdCount: created.length,
@@ -321,7 +452,24 @@ router.post("/admin/blocks/bulk", requireAdmin, (req, res) => {
   checkSeries().catch((err) => console.error("[alerts] Error en el chequeo inmediato:", err.message));
 });
 
-// Sacar un bloqueo (volver a habilitar ese horario para reservar).
+// Cambiar motivo y/o color de todos los bloqueos de una serie a la vez
+// (equivalente a editar "todos los eventos" de una serie en Google
+// Calendar).
+router.patch("/admin/blocks/series/:seriesId", requireAdmin, (req, res) => {
+  const { reason, color } = req.body || {};
+  const series = updateBlockSeries(req.params.seriesId, { reason, color });
+  if (!series) return res.status(404).json({ error: "Serie no encontrada" });
+  res.json({ series });
+});
+
+// Anular todos los bloqueos de una serie de una sola vez.
+router.delete("/admin/blocks/series/:seriesId", requireAdmin, (req, res) => {
+  const removed = removeBlockSeries(req.params.seriesId);
+  if (!removed) return res.status(404).json({ error: "Serie no encontrada" });
+  res.status(204).end();
+});
+
+// Sacar un bloqueo puntual (volver a habilitar ese horario para reservar).
 router.delete("/admin/blocks/:id", requireAdmin, (req, res) => {
   const removed = removeBlock(req.params.id);
   if (!removed) return res.status(404).json({ error: "Bloqueo no encontrado" });

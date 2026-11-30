@@ -1,0 +1,6 @@
+node_modules/
+.env
+# Acá vive el archivo JSON donde persist.js guarda reservas/bloqueos/holds.
+# No se sube al repo: es el estado real del club en cada ambiente (local,
+# Render, etc.), no algo para versionar.
+data/

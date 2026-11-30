@@ -49,6 +49,36 @@ const STATUS_LABEL = {
 };
 
 const HOURS = Array.from({ length: 13 }, (_, i) => 9 + i);
+
+// Paleta de colores para distinguir bloqueos a simple vista (clases,
+// mantenimiento, torneos, etc.) — además del picker nativo para elegir
+// cualquier color.
+const BLOCK_COLOR_PRESETS = ["#E1583C", "#F4C24C", "#7FB56A", "#4C86F4", "#9B59B6", "#607D8B"];
+const DEFAULT_BLOCK_COLOR = "#E1583C";
+
+function ColorPicker({ value, onChange }) {
+  return (
+    <div className="admin-color-picker">
+      {BLOCK_COLOR_PRESETS.map((c) => (
+        <button
+          type="button"
+          key={c}
+          className={`admin-color-swatch ${value === c ? "selected" : ""}`}
+          style={{ background: c }}
+          onClick={() => onChange(c)}
+          aria-label={`Color ${c}`}
+        />
+      ))}
+      <input
+        type="color"
+        className="admin-color-custom"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        title="Color personalizado"
+      />
+    </div>
+  );
+}
 const WEEKDAYS = [
   { label: "Lun", value: 1 },
   { label: "Mar", value: 2 },
@@ -80,6 +110,7 @@ export default function Admin() {
   const [token, setToken] = useState(() => localStorage.getItem("admin_token") || "");
   const [tokenInput, setTokenInput] = useState("");
   const [authError, setAuthError] = useState(null);
+  const [role, setRole] = useState(null); // "admin" | "employee" — se resuelve apenas hay token
 
   const days = useMemo(() => nextDays(14), []);
   const [dateIdx, setDateIdx] = useState(0);
@@ -91,7 +122,20 @@ export default function Admin() {
 
   const [blockTarget, setBlockTarget] = useState(null); // { courtId, courtName, hour }
   const [blockReason, setBlockReason] = useState("");
+  const [blockColor, setBlockColor] = useState(DEFAULT_BLOCK_COLOR);
   const [detailSlot, setDetailSlot] = useState(null); // reserved slot detail popover
+
+  // Bloqueo existente sobre el que se hizo click, y el flujo de
+  // modificar/anular (con el mismo patrón que Google Calendar: si es
+  // parte de una serie, primero pregunta si el cambio aplica sólo a ese
+  // turno o a toda la serie).
+  const [blockDetail, setBlockDetail] = useState(null); // { blockId, seriesId, courtId, courtName, hour, date, reason, color, seriesCount }
+  const [blockStep, setBlockStep] = useState(null); // null | "scope-edit" | "scope-delete" | "edit"
+  const [blockEditScope, setBlockEditScope] = useState("one"); // "one" | "all"
+  const [blockEditReason, setBlockEditReason] = useState("");
+  const [blockEditColor, setBlockEditColor] = useState(DEFAULT_BLOCK_COLOR);
+  const [blockActionBusy, setBlockActionBusy] = useState(false);
+  const [blockActionError, setBlockActionError] = useState(null);
 
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
   const [cancelReason, setCancelReason] = useState("");
@@ -113,6 +157,7 @@ export default function Admin() {
   const [bulkEnd, setBulkEnd] = useState(dateKey);
   const [bulkWeekdays, setBulkWeekdays] = useState([]);
   const [bulkReason, setBulkReason] = useState("");
+  const [bulkColor, setBulkColor] = useState(DEFAULT_BLOCK_COLOR);
   const [bulkResult, setBulkResult] = useState(null);
   const [bulkError, setBulkError] = useState(null);
 
@@ -120,6 +165,17 @@ export default function Admin() {
   const [sheetData, setSheetData] = useState(null); // { header, rows, sheetUrl }
   const [sheetLoading, setSheetLoading] = useState(false);
   const [sheetError, setSheetError] = useState(null);
+
+  // Chooser que ve el admin al tocar un horario disponible: bloquearlo, o
+  // preservarlo para un cliente. El empleado no tiene esta elección — para
+  // él, tocar un horario disponible va directo a "preservar".
+  const [slotChoice, setSlotChoice] = useState(null); // { courtId, courtName, hour }
+
+  const [preserveTarget, setPreserveTarget] = useState(null); // { courtId, courtName, hour }
+  const [preserveName, setPreserveName] = useState("");
+  const [preservePhone, setPreservePhone] = useState("");
+  const [preserveBusy, setPreserveBusy] = useState(false);
+  const [preserveError, setPreserveError] = useState(null);
 
   const loadSchedule = useCallback(() => {
     if (!token) return;
@@ -143,6 +199,22 @@ export default function Admin() {
   useEffect(() => {
     loadSchedule();
   }, [loadSchedule]);
+
+  useEffect(() => {
+    if (!token) {
+      setRole(null);
+      return;
+    }
+    adminApi
+      .whoami(token)
+      .then((r) => setRole(r.role))
+      .catch(() => {
+        // Si la clave dejó de ser válida, loadSchedule ya se encarga de
+        // desloguear y mostrar el error — acá sólo evitamos quedarnos con
+        // un rol viejo.
+        setRole(null);
+      });
+  }, [token]);
 
   const loadSheet = useCallback(() => {
     if (!token) return;
@@ -171,18 +243,26 @@ export default function Admin() {
     localStorage.removeItem("admin_token");
     setToken("");
     setTokenInput("");
+    setRole(null);
   };
 
   const openBlock = (courtId, courtName, hour) => {
     setBlockTarget({ courtId, courtName, hour });
     setBlockReason("");
+    setBlockColor(DEFAULT_BLOCK_COLOR);
   };
 
   const confirmBlock = async () => {
     if (!blockTarget) return;
     try {
       await adminApi.createBlock(
-        { courtId: blockTarget.courtId, date: dateKey, hour: blockTarget.hour, reason: blockReason },
+        {
+          courtId: blockTarget.courtId,
+          date: dateKey,
+          hour: blockTarget.hour,
+          reason: blockReason,
+          color: blockColor,
+        },
         token
       );
       setBlockTarget(null);
@@ -192,12 +272,143 @@ export default function Admin() {
     }
   };
 
-  const unblock = async (blockId) => {
+  const openPreserve = (courtId, courtName, hour) => {
+    setSlotChoice(null);
+    setPreserveTarget({ courtId, courtName, hour });
+    setPreserveName("");
+    setPreservePhone("");
+    setPreserveError(null);
+  };
+
+  const confirmPreserve = async () => {
+    if (!preserveTarget) return;
+    if (!preserveName.trim() || !preservePhone.trim()) {
+      setPreserveError("Completá nombre y WhatsApp del cliente.");
+      return;
+    }
+    setPreserveBusy(true);
+    setPreserveError(null);
     try {
-      await adminApi.removeBlock(blockId, token);
+      await adminApi.preserveReservation(
+        {
+          courtId: preserveTarget.courtId,
+          date: dateKey,
+          hour: preserveTarget.hour,
+          clientName: preserveName.trim(),
+          clientPhone: preservePhone.trim(),
+        },
+        token
+      );
+      setPreserveTarget(null);
       loadSchedule();
     } catch (err) {
-      setError(err.message);
+      setPreserveError(err.message);
+    } finally {
+      setPreserveBusy(false);
+    }
+  };
+
+  // Click sobre un horario disponible: el admin elige entre bloquearlo o
+  // preservarlo para un cliente; el empleado va directo a preservarlo (no
+  // tiene permiso para bloquear).
+  const handleAvailableClick = (courtId, courtName, hour) => {
+    if (role === "admin") {
+      setSlotChoice({ courtId, courtName, hour });
+    } else {
+      openPreserve(courtId, courtName, hour);
+    }
+  };
+
+
+  // Click sobre un turno ya bloqueado: abre el detalle en vez de anularlo
+  // directo, para poder elegir entre modificarlo o anularlo (y, si es
+  // parte de una serie, el alcance del cambio).
+  const openBlockDetail = (court, slot) => {
+    setBlockDetail({
+      blockId: slot.blockId,
+      seriesId: slot.seriesId || null,
+      seriesCount: slot.seriesCount || null,
+      courtId: court.courtId,
+      courtName: court.courtName,
+      hour: slot.hour,
+      date: dateKey,
+      reason: slot.reason || "",
+      color: slot.color || DEFAULT_BLOCK_COLOR,
+    });
+    setBlockStep(null);
+    setBlockActionError(null);
+  };
+
+  const closeBlockDetail = () => {
+    setBlockDetail(null);
+    setBlockStep(null);
+    setBlockActionError(null);
+  };
+
+  const startEditBlock = () => {
+    if (!blockDetail) return;
+    if (blockDetail.seriesId) {
+      setBlockStep("scope-edit");
+    } else {
+      chooseEditScope("one");
+    }
+  };
+
+  const chooseEditScope = (scope) => {
+    setBlockEditScope(scope);
+    setBlockEditReason(blockDetail.reason);
+    setBlockEditColor(blockDetail.color);
+    setBlockActionError(null);
+    setBlockStep("edit");
+  };
+
+  const submitBlockEdit = async () => {
+    if (!blockDetail) return;
+    setBlockActionBusy(true);
+    setBlockActionError(null);
+    try {
+      if (blockEditScope === "all" && blockDetail.seriesId) {
+        await adminApi.updateBlockSeries(
+          blockDetail.seriesId,
+          { reason: blockEditReason, color: blockEditColor },
+          token
+        );
+      } else {
+        await adminApi.updateBlock(blockDetail.blockId, { reason: blockEditReason, color: blockEditColor }, token);
+      }
+      closeBlockDetail();
+      loadSchedule();
+    } catch (err) {
+      setBlockActionError(err.message);
+    } finally {
+      setBlockActionBusy(false);
+    }
+  };
+
+  const startDeleteBlock = () => {
+    if (!blockDetail) return;
+    if (blockDetail.seriesId) {
+      setBlockStep("scope-delete");
+    } else {
+      confirmDeleteBlock("one");
+    }
+  };
+
+  const confirmDeleteBlock = async (scope) => {
+    if (!blockDetail) return;
+    setBlockActionBusy(true);
+    setBlockActionError(null);
+    try {
+      if (scope === "all" && blockDetail.seriesId) {
+        await adminApi.removeBlockSeries(blockDetail.seriesId, token);
+      } else {
+        await adminApi.removeBlock(blockDetail.blockId, token);
+      }
+      closeBlockDetail();
+      loadSchedule();
+    } catch (err) {
+      setBlockActionError(err.message);
+      setBlockActionBusy(false);
     }
   };
 
@@ -269,6 +480,7 @@ export default function Admin() {
     setBulkEnd(dateKey);
     setBulkWeekdays([]);
     setBulkReason("");
+    setBulkColor(DEFAULT_BLOCK_COLOR);
     setBulkResult(null);
     setBulkError(null);
     setBulkOpen(true);
@@ -283,7 +495,7 @@ export default function Admin() {
     setBulkError(null);
     try {
       const res = await adminApi.createBulkBlock(
-        { courtId: bulkCourtId, hour: Number(bulkHour), dates: bulkDates, reason: bulkReason },
+        { courtId: bulkCourtId, hour: Number(bulkHour), dates: bulkDates, reason: bulkReason, color: bulkColor },
         token
       );
       setBulkResult(res);
@@ -323,26 +535,29 @@ export default function Admin() {
     <main className="app">
       <div className="hero admin-hero">
         <div className="hero-inner">
-          <div className="eyebrow">Panel de administrador</div>
+          <div className="eyebrow">{role === "employee" ? "Panel de empleado" : "Panel de administrador"}</div>
           <h1 className="display" style={{ fontSize: "clamp(32px, 6vw, 54px)" }}>
             Calendario de canchas
           </h1>
           <p style={{ marginBottom: 10 }}>
-            Tocá un horario disponible para bloquearlo (clases, mantenimiento), o uno bloqueado para volver a
-            habilitarlo.
+            {role === "employee"
+              ? "Tocá un horario disponible para preservarlo a nombre de un cliente."
+              : "Tocá un horario disponible para bloquearlo o preservarlo para un cliente, o uno bloqueado para modificarlo o anularlo."}
           </p>
-          <div className="admin-tabs" style={{ margin: "4px 0 14px" }}>
-            <button
-              className={`tab ${view === "calendar" ? "active futbol" : ""}`}
-              onClick={() => setView("calendar")}
-            >
-              Calendario
-            </button>
-            <button className={`tab ${view === "sheet" ? "active futbol" : ""}`} onClick={() => setView("sheet")}>
-              Planilla
-            </button>
-          </div>
-          {view === "calendar" && (
+          {role === "admin" && (
+            <div className="admin-tabs" style={{ margin: "4px 0 14px" }}>
+              <button
+                className={`tab ${view === "calendar" ? "active futbol" : ""}`}
+                onClick={() => setView("calendar")}
+              >
+                Calendario
+              </button>
+              <button className={`tab ${view === "sheet" ? "active futbol" : ""}`} onClick={() => setView("sheet")}>
+                Planilla
+              </button>
+            </div>
+          )}
+          {view === "calendar" && role === "admin" && (
             <button className="btn btn-primary" onClick={openBulk} style={{ marginRight: 10 }}>
               Bloquear varios turnos
             </button>
@@ -388,12 +603,13 @@ export default function Admin() {
                   <button
                     key={slot.hour}
                     className={`admin-slot admin-slot-${slot.status}`}
+                    style={slot.status === "blocked" && slot.color ? { background: slot.color } : undefined}
                     disabled={slot.status === "past" || slot.status === "holding"}
                     onClick={() => {
                       if (slot.status === "available") {
-                        openBlock(court.courtId, court.courtName, slot.hour);
+                        handleAvailableClick(court.courtId, court.courtName, slot.hour);
                       } else if (slot.status === "blocked") {
-                        unblock(slot.blockId);
+                        if (role === "admin") openBlockDetail(court, slot);
                       } else if (slot.status === "reserved") {
                         setDetailSlot({
                           ...slot,
@@ -495,6 +711,83 @@ export default function Admin() {
       </section>
       )}
 
+      {slotChoice && (
+        <div className="hold-overlay" onClick={() => setSlotChoice(null)}>
+          <div className="hold-card" onClick={(e) => e.stopPropagation()}>
+            <div className="eyebrow">
+              {slotChoice.courtName} — {String(slotChoice.hour).padStart(2, "0")}:00
+            </div>
+            <p style={{ fontSize: 12.5, color: "var(--chalk-dim)", marginTop: 0 }}>
+              ¿Qué querés hacer con este horario?
+            </p>
+            <div className="hold-actions" style={{ flexWrap: "wrap" }}>
+              <button className="btn btn-ghost" onClick={() => setSlotChoice(null)}>
+                Cancelar
+              </button>
+              <button
+                className="btn btn-outline"
+                onClick={() => {
+                  openBlock(slotChoice.courtId, slotChoice.courtName, slotChoice.hour);
+                  setSlotChoice(null);
+                }}
+              >
+                Bloquear horario
+              </button>
+              <button
+                className="btn btn-primary"
+                onClick={() => openPreserve(slotChoice.courtId, slotChoice.courtName, slotChoice.hour)}
+              >
+                Preservar para un cliente
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {preserveTarget && (
+        <div className="hold-overlay" onClick={() => setPreserveTarget(null)}>
+          <div className="hold-card" onClick={(e) => e.stopPropagation()}>
+            <div className="eyebrow">Preservar turno</div>
+            <div className="row">
+              <span>Cancha</span>
+              <b>{preserveTarget.courtName}</b>
+            </div>
+            <div className="row">
+              <span>Horario</span>
+              <b>{String(preserveTarget.hour).padStart(2, "0")}:00</b>
+            </div>
+            <input
+              className="input"
+              style={{ marginTop: 14 }}
+              placeholder="Nombre del cliente"
+              value={preserveName}
+              onChange={(e) => setPreserveName(e.target.value)}
+              autoFocus
+            />
+            <input
+              className="input"
+              style={{ marginTop: 8 }}
+              placeholder="WhatsApp del cliente"
+              value={preservePhone}
+              onChange={(e) => setPreservePhone(e.target.value)}
+            />
+            <p style={{ fontSize: 12.5, color: "var(--chalk-dim)", margin: "10px 0 0" }}>
+              El horario queda ocupado ya mismo, sin cobrar nada ahora. Un día antes le mandamos un WhatsApp al
+              cliente para que confirme — si no contesta antes de que llegue el turno, se libera solo.
+            </p>
+            {preserveError && <p style={{ color: "var(--danger)", fontSize: 13 }}>{preserveError}</p>}
+            <div className="hold-actions">
+              <button className="btn btn-ghost" onClick={() => setPreserveTarget(null)} disabled={preserveBusy}>
+                Cancelar
+              </button>
+              <button className="btn btn-primary" onClick={confirmPreserve} disabled={preserveBusy}>
+                {preserveBusy ? "Guardando…" : "Preservar turno"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {blockTarget && (
         <div className="hold-overlay" onClick={() => setBlockTarget(null)}>
           <div className="hold-card" onClick={(e) => e.stopPropagation()}>
@@ -515,12 +808,120 @@ export default function Admin() {
               onChange={(e) => setBlockReason(e.target.value)}
               autoFocus
             />
+            <label className="admin-field-label">Color</label>
+            <ColorPicker value={blockColor} onChange={setBlockColor} />
             <div className="hold-actions">
               <button className="btn btn-ghost" onClick={() => setBlockTarget(null)}>
                 Cancelar
               </button>
               <button className="btn btn-primary" onClick={confirmBlock}>
                 Bloquear
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {blockDetail && !blockStep && (
+        <div className="hold-overlay" onClick={closeBlockDetail}>
+          <div className="hold-card" onClick={(e) => e.stopPropagation()}>
+            <div className="eyebrow">Bloqueo</div>
+            <div className="row">
+              <span>Cancha</span>
+              <b>{blockDetail.courtName}</b>
+            </div>
+            <div className="row">
+              <span>Horario</span>
+              <b>{String(blockDetail.hour).padStart(2, "0")}:00</b>
+            </div>
+            <div className="row">
+              <span>Motivo</span>
+              <b>{blockDetail.reason || "—"}</b>
+            </div>
+            {blockDetail.seriesId && (
+              <p style={{ fontSize: 12.5, color: "var(--chalk-dim)", marginTop: 6 }}>
+                Es parte de una serie de {blockDetail.seriesCount} turno{blockDetail.seriesCount === 1 ? "" : "s"}{" "}
+                bloqueados juntos.
+              </p>
+            )}
+            <div className="hold-actions">
+              <button className="btn btn-ghost" onClick={closeBlockDetail}>
+                Cerrar
+              </button>
+              <button className="btn btn-ghost" onClick={startEditBlock}>
+                Modificar
+              </button>
+              <button
+                className="btn btn-primary"
+                style={{ background: "var(--danger)", borderColor: "var(--danger)" }}
+                onClick={startDeleteBlock}
+              >
+                Anular
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {blockDetail && (blockStep === "scope-edit" || blockStep === "scope-delete") && (
+        <div className="hold-overlay" onClick={closeBlockDetail}>
+          <div className="hold-card" onClick={(e) => e.stopPropagation()}>
+            <div className="eyebrow">{blockStep === "scope-edit" ? "Modificar bloqueo" : "Anular bloqueo"}</div>
+            <p style={{ fontSize: 12.5, color: "var(--chalk-dim)", marginTop: 0 }}>
+              Este turno es parte de una serie de {blockDetail.seriesCount} turno
+              {blockDetail.seriesCount === 1 ? "" : "s"} bloqueados juntos. ¿
+              {blockStep === "scope-edit" ? "Qué querés modificar" : "Qué querés anular"}?
+            </p>
+            {blockActionError && <p style={{ color: "var(--danger)", fontSize: 13 }}>{blockActionError}</p>}
+            <div className="hold-actions" style={{ flexWrap: "wrap" }}>
+              <button className="btn btn-ghost" onClick={closeBlockDetail} disabled={blockActionBusy}>
+                Volver
+              </button>
+              <button
+                className="btn btn-outline"
+                disabled={blockActionBusy}
+                onClick={() =>
+                  blockStep === "scope-edit" ? chooseEditScope("one") : confirmDeleteBlock("one")
+                }
+              >
+                Sólo este turno
+              </button>
+              <button
+                className="btn btn-primary"
+                disabled={blockActionBusy}
+                onClick={() =>
+                  blockStep === "scope-edit" ? chooseEditScope("all") : confirmDeleteBlock("all")
+                }
+              >
+                Todos los de la serie
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {blockDetail && blockStep === "edit" && (
+        <div className="hold-overlay" onClick={closeBlockDetail}>
+          <div className="hold-card" onClick={(e) => e.stopPropagation()}>
+            <div className="eyebrow">
+              Modificar {blockEditScope === "all" ? "toda la serie" : "este turno"}
+            </div>
+            <input
+              className="input"
+              placeholder="Motivo"
+              value={blockEditReason}
+              onChange={(e) => setBlockEditReason(e.target.value)}
+              autoFocus
+            />
+            <label className="admin-field-label">Color</label>
+            <ColorPicker value={blockEditColor} onChange={setBlockEditColor} />
+            {blockActionError && <p style={{ color: "var(--danger)", fontSize: 13 }}>{blockActionError}</p>}
+            <div className="hold-actions">
+              <button className="btn btn-ghost" onClick={closeBlockDetail} disabled={blockActionBusy}>
+                Cancelar
+              </button>
+              <button className="btn btn-primary" onClick={submitBlockEdit} disabled={blockActionBusy}>
+                {blockActionBusy ? "Guardando…" : "Guardar cambios"}
               </button>
             </div>
           </div>
@@ -551,21 +952,35 @@ export default function Admin() {
               <span>Monto</span>
               <b>${detailSlot.amount?.toLocaleString("es-AR")}</b>
             </div>
+            {detailSlot.source === "staff" && (
+              <p style={{ fontSize: 12.5, color: "var(--chalk-dim)", marginTop: 6 }}>
+                Preservado por el club (sin cobrar) —{" "}
+                {detailSlot.confirmationStatus === "confirmed"
+                  ? "el cliente ya lo confirmó por WhatsApp."
+                  : detailSlot.confirmationStatus === "awaiting"
+                  ? "esperando que el cliente confirme por WhatsApp."
+                  : "todavía no le pedimos confirmación (falta más de un día para el turno)."}
+              </p>
+            )}
             {actionError && <p style={{ color: "var(--danger)", fontSize: 13 }}>{actionError}</p>}
             <div className="hold-actions" style={{ flexWrap: "wrap" }}>
               <button className="btn btn-ghost" onClick={closeDetail}>
                 Cerrar
               </button>
-              <button className="btn btn-ghost" onClick={openEdit}>
-                Modificar
-              </button>
-              <button
-                className="btn btn-primary"
-                style={{ background: "var(--danger)", borderColor: "var(--danger)" }}
-                onClick={openCancelConfirm}
-              >
-                Cancelar reserva
-              </button>
+              {role === "admin" && (
+                <>
+                  <button className="btn btn-ghost" onClick={openEdit}>
+                    Modificar
+                  </button>
+                  <button
+                    className="btn btn-primary"
+                    style={{ background: "var(--danger)", borderColor: "var(--danger)" }}
+                    onClick={openCancelConfirm}
+                  >
+                    Cancelar reserva
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -578,7 +993,9 @@ export default function Admin() {
             <p style={{ fontSize: 12.5, color: "var(--chalk-dim)", marginTop: 0 }}>
               Se libera el horario ({detailSlot.courtName}, {detailSlot.date} a las{" "}
               {String(detailSlot.hour).padStart(2, "0")}:00) y se le avisa a {detailSlot.clientName} por
-              WhatsApp.
+              WhatsApp.{" "}
+              {detailSlot.source !== "staff" &&
+                "Si el turno estaba pagado, la devolución del dinero por Mercado Pago se dispara sola."}
             </p>
             <input
               className="input"
@@ -717,6 +1134,9 @@ export default function Admin() {
               value={bulkReason}
               onChange={(e) => setBulkReason(e.target.value)}
             />
+
+            <label className="admin-field-label">Color (para distinguir este bloqueo de otros)</label>
+            <ColorPicker value={bulkColor} onChange={setBulkColor} />
 
             <p style={{ fontSize: 12.5, color: "var(--chalk-dim)", margin: "12px 0 0" }}>
               Esto va a bloquear <b>{bulkDates.length}</b> turno{bulkDates.length === 1 ? "" : "s"}

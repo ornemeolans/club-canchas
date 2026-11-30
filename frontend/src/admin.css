@@ -122,6 +122,33 @@
   border-color: var(--flood);
 }
 
+.admin-color-picker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.admin-color-swatch {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+}
+.admin-color-swatch.selected {
+  border-color: var(--chalk);
+}
+.admin-color-custom {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+}
+
 .admin-tabs {
   display: flex;
   gap: 10px;

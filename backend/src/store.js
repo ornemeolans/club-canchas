@@ -1,8 +1,11 @@
-// Store en memoria. Para producción real conviene reemplazarlo por una base
-// de datos (Postgres, SQLite, etc.) — la interfaz de abajo es la que hay que
-// mantener si se migra.
+// Store en memoria, respaldado en PostgreSQL (o en un archivo JSON en
+// desarrollo local) — ver persist.js. Todas las lecturas salen de memoria;
+// cada cambio llama a persist() para que quede guardado.
 
 import { nanoid } from "nanoid";
+import { loadState, saveState, flushState } from "./persist.js";
+
+export { flushState };
 
 const HOLD_MINUTES = 5;
 const HOLD_MS = HOLD_MINUTES * 60 * 1000;
@@ -112,11 +115,21 @@ export function getBlock(courtId, date, hour) {
   return blocks.find((b) => slotKey(b.courtId, b.date, b.hour) === slotKey(courtId, date, hour)) || null;
 }
 
-export function createBlock({ courtId, date, hour, reason, seriesId }) {
+export function createBlock({ courtId, date, hour, reason, seriesId, color }) {
   if (isSlotBlocked(courtId, date, hour)) return null;
   const id = nanoid(10);
-  const block = { id, courtId, date, hour, reason: reason || "", seriesId: seriesId || null, createdAt: Date.now() };
+  const block = {
+    id,
+    courtId,
+    date,
+    hour,
+    reason: reason || "",
+    seriesId: seriesId || null,
+    color: color || null,
+    createdAt: Date.now(),
+  };
   blocks.push(block);
+  persist();
   return block;
 }
 
@@ -124,7 +137,20 @@ export function removeBlock(id) {
   const idx = blocks.findIndex((b) => b.id === id);
   if (idx === -1) return false;
   blocks.splice(idx, 1);
+  persist();
   return true;
+}
+
+// Cambia motivo y/o color de un bloqueo puntual, sin tocar el resto de la
+// serie a la que pertenezca (si pertenece a alguna). Sólo actualiza los
+// campos que vienen definidos.
+export function updateBlock(id, { reason, color } = {}) {
+  const block = blocks.find((b) => b.id === id);
+  if (!block) return null;
+  if (reason !== undefined) block.reason = reason || "";
+  if (color !== undefined) block.color = color || null;
+  persist();
+  return block;
 }
 
 // blockSeries: agrupa un bloqueo masivo (ej. "cancha de tenis 1, 18hs,
@@ -133,12 +159,44 @@ export function removeBlock(id) {
 // [{ id, courtId, hour, reason, dates: [...], lastDate, createdAt, alerted }]
 const blockSeries = [];
 
-export function createBlockSeries({ courtId, hour, dates, reason }) {
+// Al arrancar, si hay un estado guardado de la última vez, lo carga acá —
+// así un reinicio del backend no borra los turnos, bloqueos ni holds en
+// curso. Tiene que ir después de declarar los cuatro arrays/Map de arriba.
+// El "await" hace que el servidor no empiece a atender pedidos hasta que
+// el estado esté cargado (si no, mostraría como libres turnos ya tomados).
+{
+  const persisted = await loadState();
+  if (persisted) {
+    if (Array.isArray(persisted.reservations)) reservations.push(...persisted.reservations);
+    if (Array.isArray(persisted.blocks)) blocks.push(...persisted.blocks);
+    if (Array.isArray(persisted.blockSeries)) blockSeries.push(...persisted.blockSeries);
+    if (Array.isArray(persisted.holds)) {
+      for (const [id, hold] of persisted.holds) holds.set(id, hold);
+    }
+    console.log(
+      `[persist] Estado recuperado: ${reservations.length} reserva(s), ${blocks.length} bloqueo(s), ${holds.size} hold(s) en curso.`
+    );
+  }
+}
+
+// Guarda una foto completa del estado en disco (con debounce — ver
+// persist.js). Se llama al final de cada función que modifica algo.
+function persist() {
+  saveState({
+    version: 1,
+    reservations,
+    blocks,
+    blockSeries,
+    holds: [...holds.entries()],
+  });
+}
+
+export function createBlockSeries({ courtId, hour, dates, reason, color }) {
   const seriesId = nanoid(10);
   const created = [];
   const skipped = [];
   for (const date of dates) {
-    const block = createBlock({ courtId, date, hour, reason, seriesId });
+    const block = createBlock({ courtId, date, hour, reason, seriesId, color });
     if (block) created.push(block);
     else skipped.push(date);
   }
@@ -148,13 +206,50 @@ export function createBlockSeries({ courtId, hour, dates, reason }) {
     courtId,
     hour,
     reason: reason || "",
+    color: color || null,
     dates: sortedDates,
     lastDate: sortedDates[sortedDates.length - 1],
     createdAt: Date.now(),
     alerted: false,
   };
   blockSeries.push(series);
+  persist();
   return { series, created, skipped };
+}
+
+export function getBlockSeries(id) {
+  return blockSeries.find((s) => s.id === id) || null;
+}
+
+// Cambia motivo y/o color para todos los bloqueos de una serie a la vez
+// (además de en la serie misma), tal como al editar "todos los eventos"
+// de una serie recurrente en Google Calendar.
+export function updateBlockSeries(seriesId, { reason, color } = {}) {
+  const series = blockSeries.find((s) => s.id === seriesId);
+  if (!series) return null;
+  if (reason !== undefined) series.reason = reason || "";
+  if (color !== undefined) series.color = color || null;
+  for (const block of blocks) {
+    if (block.seriesId === seriesId) {
+      if (reason !== undefined) block.reason = reason || "";
+      if (color !== undefined) block.color = color || null;
+    }
+  }
+  persist();
+  return series;
+}
+
+// Anula de una sola vez todos los bloqueos de una serie (equivalente a
+// borrar "todos los eventos" de una serie recurrente).
+export function removeBlockSeries(seriesId) {
+  const idx = blockSeries.findIndex((s) => s.id === seriesId);
+  if (idx === -1) return false;
+  blockSeries.splice(idx, 1);
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    if (blocks[i].seriesId === seriesId) blocks.splice(i, 1);
+  }
+  persist();
+  return true;
 }
 
 // Series cuyo último turno bloqueado ya es hoy (o quedó atrás) y todavía no
@@ -167,6 +262,7 @@ export function listSeriesNeedingAlert() {
 export function markSeriesAlerted(id) {
   const series = blockSeries.find((s) => s.id === id);
   if (series) series.alerted = true;
+  persist();
 }
 
 export function isSlotTaken(courtId, date, hour) {
@@ -225,13 +321,27 @@ export function getCourtSchedule(courtId, date) {
         clientName: reservation.clientName,
         clientPhone: reservation.clientPhone,
         amount: reservation.amount,
+        source: reservation.source || "client",
+        confirmationStatus: reservation.confirmationStatus || null,
       });
       continue;
     }
 
     const block = getBlock(courtId, date, hour);
     if (block) {
-      hours.push({ hour, status: "blocked", blockId: block.id, reason: block.reason });
+      // Si el bloqueo es parte de una serie, se informa cuántos turnos
+      // tiene en total esa serie — así el panel puede avisar el alcance
+      // real antes de modificar o anular "todos los de la serie".
+      const series = block.seriesId ? getBlockSeries(block.seriesId) : null;
+      hours.push({
+        hour,
+        status: "blocked",
+        blockId: block.id,
+        reason: block.reason,
+        color: block.color,
+        seriesId: block.seriesId,
+        seriesCount: series ? series.dates.length : null,
+      });
       continue;
     }
 
@@ -276,6 +386,7 @@ export function createHold({ courtId, date, hour, clientName, clientPhone }) {
     createdAt: Date.now(),
   };
   holds.set(id, hold);
+  persist();
   return hold;
 }
 
@@ -289,6 +400,7 @@ export function attachPreference(id, preferenceId) {
   hold.preferenceId = preferenceId;
   hold.status = "paying";
   hold.expiresAt = Date.now() + PAYMENT_GRACE_MS;
+  persist();
   return hold;
 }
 
@@ -324,6 +436,7 @@ export function confirmHold(id, paymentId) {
   };
   reservations.push(reservation);
   holds.delete(id);
+  persist();
   return reservation;
 }
 
@@ -335,6 +448,105 @@ export function getReservation(id) {
   return reservations.find((r) => r.id === id) || null;
 }
 
+function phoneDigits(phone) {
+  return String(phone || "").replace(/\D/g, "");
+}
+
+// Compara dos teléfonos sin que importe si a uno le falta el "54" de
+// código de país adelante: el que carga el empleado puede no tenerlo, pero
+// WhatsApp siempre manda el número completo en los mensajes entrantes.
+function samePhone(a, b) {
+  const da = phoneDigits(a);
+  const db = phoneDigits(b);
+  if (!da || !db) return false;
+  return da === db || da.endsWith(db) || db.endsWith(da);
+}
+
+// Reserva "preservada": la carga un empleado del club a pedido de un
+// cliente, sin cobrar en el momento. Ocupa el horario ya mismo (vive en el
+// mismo array `reservations`, así que isSlotTaken/getCourtSchedule la
+// tratan como cualquier otro turno tomado) pero queda con
+// confirmationStatus "pending" hasta que, un día antes, se le pide al
+// cliente por WhatsApp que la confirme (ver preserve.js).
+export function createPreservedReservation({ courtId, date, hour, clientName, clientPhone, employeeName }) {
+  if (isPastSlot(date, hour)) return { error: "past" };
+  if (isSlotTaken(courtId, date, hour)) return { error: "taken" };
+
+  const found = findCourt(courtId);
+  if (!found) return { error: "invalid_court" };
+
+  const id = nanoid(10);
+  const reservation = {
+    id,
+    courtId,
+    courtName: found.court.name,
+    sportLabel: found.sport.label,
+    date,
+    hour,
+    amount: found.sport.price,
+    clientName,
+    clientPhone,
+    paymentId: null, // no se cobró online — por eso al cancelarla no hay nada que devolver
+    source: "staff",
+    employeeName: employeeName || "",
+    confirmationStatus: "pending", // pending -> awaiting -> confirmed (o se libera antes si contesta que no)
+    confirmationRequestedAt: null,
+    confirmedAt: new Date().toISOString(),
+  };
+  reservations.push(reservation);
+  persist();
+  return { reservation };
+}
+
+// Turnos preservados a los que ya les toca el pedido de confirmación por
+// WhatsApp (falta 24hs o menos) y todavía no se les mandó.
+export function listPreservedReservationsNeedingConfirmationRequest() {
+  const now = nowInClubTimezone();
+  const nowMinutes = toMinutesSinceEpoch(now.date, now.hour, now.minute);
+  return reservations.filter((r) => {
+    if (r.source !== "staff" || r.confirmationStatus !== "pending") return false;
+    const slotMinutes = toMinutesSinceEpoch(r.date, r.hour);
+    return slotMinutes - nowMinutes <= 24 * 60;
+  });
+}
+
+export function markConfirmationRequested(id) {
+  const r = reservations.find((x) => x.id === id);
+  if (r) {
+    r.confirmationStatus = "awaiting";
+    r.confirmationRequestedAt = new Date().toISOString();
+  }
+  persist();
+  return r;
+}
+
+// Turnos preservados que quedaron esperando respuesta y cuyo horario ya
+// llegó (mismo margen que isPastSlot usa para todo lo demás) sin que el
+// cliente contestara — hay que liberarlos.
+export function listPreservedReservationsToRelease() {
+  return reservations.filter(
+    (r) => r.source === "staff" && r.confirmationStatus === "awaiting" && isPastSlot(r.date, r.hour)
+  );
+}
+
+// Entre los turnos preservados que están esperando respuesta, busca el más
+// próximo en el tiempo para ese teléfono — por si el mismo cliente tiene
+// más de un turno preservado a la vez, la respuesta se aplica al que tiene
+// más cerca.
+export function findAwaitingConfirmationByPhone(phone) {
+  const candidates = reservations
+    .filter((r) => r.source === "staff" && r.confirmationStatus === "awaiting" && samePhone(r.clientPhone, phone))
+    .sort((a, b) => toMinutesSinceEpoch(a.date, a.hour) - toMinutesSinceEpoch(b.date, b.hour));
+  return candidates[0] || null;
+}
+
+export function confirmPreservedReservation(id) {
+  const r = reservations.find((x) => x.id === id);
+  if (r) r.confirmationStatus = "confirmed";
+  persist();
+  return r;
+}
+
 // Baja de una reserva confirmada, hecha por el admin (a pedido del
 // cliente, por ejemplo). Libera el horario: al sacarla de `reservations`,
 // vuelve a aparecer como disponible.
@@ -342,6 +554,7 @@ export function cancelReservation(id) {
   const idx = reservations.findIndex((r) => r.id === id);
   if (idx === -1) return null;
   const [removed] = reservations.splice(idx, 1);
+  persist();
   return removed;
 }
 
@@ -395,15 +608,19 @@ export function updateReservation(id, { courtId, date, hour } = {}) {
   current.updatedAt = new Date().toISOString();
   current.updateCount = (current.updateCount || 0) + 1;
 
+  persist();
   return { reservation: current, previous };
 }
 
 // Limpieza periódica de holds vencidos.
 setInterval(() => {
   const now = Date.now();
+  let changed = false;
   for (const [id, hold] of holds) {
     if (hold.status !== "confirmed" && hold.expiresAt <= now) {
       holds.delete(id);
+      changed = true;
     }
   }
+  if (changed) persist();
 }, 15_000).unref();
